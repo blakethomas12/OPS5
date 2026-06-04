@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: minecraft-config
+  namespace: minecraft
+data:
+  EULA: "TRUE"
+  MEMORY: "1G"
+  MOTD: "{{ minecraft_motd }}"
+  TYPE: "VANILLA"
+  ONLINE_MODE: "FALSE"

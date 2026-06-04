@@ -1,0 +1,296 @@
+- name: Configure Minecraft server with observability
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    minecraft_motd: "thomblak-934499222"
+
+    minecraft_data_dir: /var/lib/minecraft
+    minecraft_restore_from_bucket: true
+    minecraft_bucket_world_prefix: "world"
+
+    k3s_version: "v1.30.5+k3s1"
+    manifests_dir: /var/lib/rancher/k3s/server/manifests
+    kubeconfig_path: /etc/rancher/k3s/k3s.yaml
+
+    # Override via --extra-vars "grafana_password=<secret>" or TF_VAR_grafana_password
+    grafana_password: "admin"
+
+  pre_tasks:
+    - name: Wait for host to be reachable
+      ansible.builtin.wait_for_connection:
+        timeout: 60
+
+    - name: Confirm vars from terraform
+      ansible.builtin.assert:
+        that:
+          - backup_bucket is defined
+          - ecr_repo_url is defined
+          - image_tag is defined
+          - aws_region is defined
+        fail_msg: "Missing terraform variables"
+
+  tasks:
+    - name: Install base packages
+      ansible.builtin.dnf:
+        name:
+          - unzip
+          - tar
+          - docker
+        state: present
+
+    - name: Install AWS CLI
+      ansible.builtin.shell: |
+        cd /tmp
+        curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o awscliv2.zip
+        unzip -q -o awscliv2.zip
+        ./aws/install --update
+      args:
+        creates: /usr/local/bin/aws
+
+    - name: Install Helm
+      ansible.builtin.shell: |
+        curl -sSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+      args:
+        creates: /usr/local/bin/helm
+
+    - name: Add prometheus-community Helm repo
+      ansible.builtin.command: helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      register: helm_repo_add
+      changed_when: '"already exists" not in helm_repo_add.stderr'
+      failed_when: helm_repo_add.rc != 0 and '"already exists" not in helm_repo_add.stderr'
+
+    - name: Update Helm repos
+      ansible.builtin.command: helm repo update
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      changed_when: false
+ 
+    - name: Ensure k3s config dir exists
+      ansible.builtin.file:
+        path: /etc/rancher/k3s
+        state: directory
+        mode: "0755"
+
+    - name: Install k3s
+      ansible.builtin.shell: |
+        curl -sfL https://get.k3s.io | \
+          INSTALL_K3S_VERSION={{ k3s_version }} \
+          sh -s - server --write-kubeconfig-mode 644
+      args:
+        creates: /usr/local/bin/k3s
+
+    - name: Wait for k3s to be ready
+      ansible.builtin.command: k3s kubectl get nodes
+      register: k3s_ready
+      retries: 12
+      delay: 5
+      until: k3s_ready.rc == 0
+      changed_when: false
+
+    - name: Ensure data folder exists
+      ansible.builtin.file:
+        path: "{{ minecraft_data_dir }}"
+        state: directory
+        owner: "1000"
+        group: "1000"
+        mode: "0755"
+
+    - name: Check if a backup exists
+      ansible.builtin.command: >
+        aws s3 ls s3://{{ backup_bucket }}/{{ minecraft_bucket_world_prefix }}/
+        --region {{ aws_region }}
+      register: s3_check
+      changed_when: false
+      failed_when: false
+
+    - name: Restore world from backup_buck
+      ansible.builtin.command: >
+        aws s3 sync
+        s3://{{ backup_bucket }}/{{ minecraft_bucket_world_prefix }}/
+        {{ minecraft_data_dir }}/
+        --region {{ aws_region }}
+      when:
+        - minecraft_restore_from_bucket | bool
+        - s3_check.rc == 0
+        - s3_check.stdout != ""
+
+    - name: Fix ownership of /data after restore
+      ansible.builtin.file:
+        path: "{{ minecraft_data_dir }}"
+        owner: "1000"
+        group: "1000"
+        recurse: true
+
+    - name: Install ECR cred refrech script
+      ansible.builtin.copy:
+        dest: /usr/local/bin/refresh-ecr-creds.sh
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          set -euo pipefail
+          REGION={{ aws_region }}
+          REGISTRY=$(echo "{{ ecr_repo_url }}" | cut -d/ -f1)
+          PASS=$(aws ecr get-login-password --region "$REGION")
+          install -d -m 0755 /etc/rancher/k3s
+          cat > /etc/rancher/k3s/registries.yaml <<EOF
+          configs:
+            "$REGISTRY":
+              auth:
+                username: AWS
+                password: "$PASS"
+          EOF
+
+    - name: Run script once
+      ansible.builtin.command: /usr/local/bin/refresh-ecr-creds.sh
+      changed_when: true
+
+    - name: Restart k3s to load ECR credentials
+      ansible.builtin.systemd:
+        name: k3s
+        state: restarted
+
+    - name: Wait for k3s to be ready after restart
+      ansible.builtin.command: k3s kubectl get nodes
+      register: k3s_ready_ecr
+      retries: 12
+      delay: 5
+      until: k3s_ready_ecr.rc == 0
+      changed_when: false
+
+    - name: Install refresh systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/ecr-refresh.service
+        mode: "0755"
+        content: |
+          [Unit]
+          Description=Refresh ECR credentials for k3s
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/bin/refresh-ecr-creds.sh
+
+    - name: Install ECR servise timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/ecr-refresh.timer
+        mode: "0755"
+        content: |
+          [Unit]
+          Description=Refresh ECR credentials for k3s
+          [Timer]
+          OnBootSec=8h
+          OnUnitActiveSec=8h
+          Unit=ecr-refresh.service
+          [Install]
+          WantedBy=timers.target
+
+    - name: Enable timer
+      ansible.builtin.systemd:
+        name: ecr-refresh.timer
+        state: started
+        enabled: true
+        daemon_reload: true
+
+
+    - name: Ensure manifest directory exists
+      ansible.builtin.file:
+        path: "{{ manifests_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Create Minecraft namespace
+      ansible.builtin.command: k3s kubectl apply -f -
+      args:
+        stdin: |
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: minecraft
+      changed_when: true
+
+    - name: Render Minecraft manifests
+      ansible.builtin.template:
+        src: "{{ item }}.yaml.j2"
+        dest: "{{ manifests_dir }}/{{ item }}.yaml"
+        mode: "0600"
+      loop:
+        - minecraft-namespace
+        - minecraft-pv-pvc
+        - minecraft-configmap
+        - minecraft-deployment
+        - minecraft-service
+        - minecraft-backup-cronjob
+      register: rendered_manifests
+
+    - name: Apply Minecraft manifests
+      ansible.builtin.command: >
+        k3s kubectl apply -f {{ manifests_dir }}/{{ item }}.yaml
+      loop:
+        - minecraft-namespace
+        - minecraft-pv-pvc
+        - minecraft-configmap
+        - minecraft-deployment
+        - minecraft-service
+        - minecraft-backup-cronjob
+      changed_when: true
+
+    # -----------------------------------------------------------------------
+    # Monitoring stack (kube-prometheus-stack)
+    # -----------------------------------------------------------------------
+
+    - name: Create monitoring namespace
+      ansible.builtin.command: k3s kubectl apply -f -
+      args:
+        stdin: |
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: monitoring
+      changed_when: true
+
+    - name: Render monitoring Helm values
+      ansible.builtin.template:
+        src: monitoring-values.yaml.j2
+        dest: /tmp/monitoring-values.yaml
+        mode: "0600"
+
+    - name: Deploy kube-prometheus-stack
+      ansible.builtin.command: >
+        helm upgrade --install kube-prometheus-stack
+        prometheus-community/kube-prometheus-stack
+        --namespace monitoring
+        --values /tmp/monitoring-values.yaml
+        --wait --timeout 5m
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      changed_when: true
+
+    - name: Render monitoring manifests
+      ansible.builtin.template:
+        src: "{{ item }}.yaml.j2"
+        dest: "/tmp/{{ item }}.yaml"
+        mode: "0600"
+      loop:
+        - minecraft-podmonitor
+        - minecraft-alert-rules
+        - grafana-dashboard-configmap
+
+    - name: Apply monitoring manifests
+      ansible.builtin.command: >
+        k3s kubectl apply -f /tmp/{{ item }}.yaml
+      loop:
+        - minecraft-podmonitor
+        - minecraft-alert-rules
+        - grafana-dashboard-configmap
+      changed_when: true
+
+    - name: Wait for Grafana to be ready
+      ansible.builtin.command: >
+        k3s kubectl rollout status deployment/kube-prometheus-stack-grafana -n monitoring
+      retries: 20
+      delay: 15
+      register: grafana_ready
+      until: grafana_ready.rc == 0
+      changed_when: false

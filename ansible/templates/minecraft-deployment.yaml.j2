@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minecraft
+  namespace: minecraft
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: minecraft
+  template:
+    metadata:
+      labels:
+        app: minecraft
+    spec:
+      initContainers:
+        - name: remove-lock
+          image: busybox
+          command: ["rm", "-f", "/data/world/session.lock"]
+          volumeMounts:
+            - name: world-data
+              mountPath: /data
+      containers:
+        - name: minecraft
+          image: {{ ecr_repo_url }}:{{ image_tag }}
+          envFrom:
+            - configMapRef:
+                name: minecraft-config
+          ports:
+            - containerPort: 25565
+              protocol: TCP
+          resources:
+            requests:
+              memory: "1.5Gi"
+              cpu: "500m"
+            limits:
+              memory: "2Gi"
+              cpu: "1500m"
+          startupProbe:
+            tcpSocket:
+              port: 25565
+            failureThreshold: 30
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 25565
+            periodSeconds: 30
+            failureThreshold: 3
+          readinessProbe:
+            tcpSocket:
+              port: 25565
+            periodSeconds: 10
+            failureThreshold: 3
+          volumeMounts:
+            - name: world-data
+              mountPath: /data
+
+        - name: mc-monitor
+          image: itzg/mc-monitor
+          args: ["export-for-prometheus", "--servers", "localhost:25565"]
+          ports:
+            - containerPort: 8080
+              name: metrics
+          resources:
+            requests:
+              memory: "32Mi"
+              cpu: "10m"
+            limits:
+              memory: "64Mi"
+              cpu: "100m"
+
+      volumes:
+        - name: world-data
+          persistentVolumeClaim:
+            claimName: minecraft-world

@@ -1,0 +1,57 @@
+# Helm values for kube-prometheus-stack
+# Tuned for single-node k3s lab — 3-day retention, 5Gi Prometheus, 1Gi Grafana
+
+prometheus:
+  prometheusSpec:
+    scrapeInterval: "60s"
+    evaluationInterval: "60s"
+    retention: "3d"
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 5Gi
+
+grafana:
+  adminPassword: "{{ grafana_password }}"
+  service:
+    type: ClusterIP
+  persistence:
+    enabled: true
+    storageClassName: local-path
+    size: 1Gi
+  sidecar:
+    dashboards:
+      enabled: true
+      searchNamespace: ALL
+      label: grafana_dashboard
+      labelValue: "1"
+
+alertmanager:
+  alertmanagerSpec:
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 500Mi
+
+# Disable components that k3s does not expose — prevents persistent "target down" alerts
+kubeEtcd:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+defaultRules:
+  rules:
+    etcd: false
+    kubeScheduler: false

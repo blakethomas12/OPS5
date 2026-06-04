@@ -1,0 +1,28 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: minecraft-backup
+  namespace: minecraft
+spec:
+  schedule: "0 */6 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: backup
+              image: amazon/aws-cli:latest
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  aws s3 sync /data/ s3://{{ backup_bucket }}/{{ minecraft_bucket_world_prefix }}/ \
+                    --region {{ aws_region }}
+              volumeMounts:
+                - name: world-data
+                  mountPath: /data
+          volumes:
+            - name: world-data
+              persistentVolumeClaim:
+                claimName: minecraft-world
